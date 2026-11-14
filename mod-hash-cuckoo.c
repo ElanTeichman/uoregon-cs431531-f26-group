@@ -7,6 +7,8 @@ Creates an array of size num_keys , populates the array with sequential session 
 uses hash_insert to populate hash table , hash_insert uses mod_hash to 
 define where the key value goes in the table. 
 
+Has infinite eviction chain bug...
+
 */
 
 #include <stdio.h>
@@ -60,6 +62,7 @@ void hash_insert(uint64_t* hash_table, int table_size, uint64_t key){
    if (hash_table[index] != 0){
       printf("Collision! Evicting tenant %" PRIu64 " for %" PRIu64 " at index %d\n", 
               hash_table[index], key, index);
+      // call recursively; could lead to eviction chain
       hash_insert(hash_table, table_size, key * SECOND_PRIME);
       NUM_COLLISIONS += 1;
    } else {
