@@ -25,9 +25,11 @@ Has infinite eviction chain bug...
 
 unsigned int PRIME = 88883;
 unsigned int SECOND_PRIME = 67000009;
+ 
+int NUM_LOST_PLAYERS = 0;
 int NUM_COLLISIONS = 0;
 
-// int MAX_EVICTION_CHAIN = 0;
+int MAX_EVICTIONS = 2;
 
 int NUM_SUCC_DELETIONS = 0;
 
@@ -54,19 +56,11 @@ uint64_t generate_session_id(void){
 }
 
 
-unsigned int mod_hash(uint64_t key, int table_size){
 /*
 
-void MurmurHash3_x86_128 ( const void * key, const int len,
+void MurmurHash3_x64_128 ( const void * key, const int len,
                             uint32_t seed, void * out )
 
-   uint64_t u_table_size = (uint64_t)table_size;
-   
-   uint64_t index = (key * PRIME) % u_table_size;
-
-   return (unsigned int)index;   
-
-"""
       One more consideration: using both halves of MurmurHash3
 
       MurmurHash3 x64_128 produces two 64-bit outputs:
@@ -74,48 +68,66 @@ void MurmurHash3_x86_128 ( const void * key, const int len,
 hash[0]
 hash[1]
 
-      Since cuckoo hashing often uses two candidate bucket locations, this is worth investigating.
+      Since cuckoo hashing often uses two candidate bucket locations,
+      this is worth investigating.
 
-      For example:
-
-unsigned int index1 = hash[0] % table_size;
-unsigned int index2 = hash[1] % table_size;
-                        
-      But, this technique means a distinct hash_insert and hash_delete for murmur
-"""
-
-*/
-   const void* murmur_key = &key;
    
+*/
+
+void calc_hash(struct playerTag player, int table_size, uint32_t seed){
+   // allocate a little array for the hashes returned by MurmurHash3_x64_128
+   uint64_t hashes[2]; 
+   MurmurHash3_x64_128(&player.session_id, 
+                       sizeof(player.session_id,
+                       seed, hashes); 
+   if (player.ev_count == 0){
+      return hashes[0];
+   } else {
+      return hashes[1];
+   }
 }
 
-void hash_insert(uint64_t* hash_table, int table_size, uint64_t key){
-   unsigned int index = mod_hash(key, table_size);
+void hash_insert(struct playerTag* hash_table, int table_size, struct playerTag player){
+   uint64_t index = calc_hash(player.session_id, table_size);
+   // grab address of current hash slot tenant
+   struct playerTag* tenant = &hash_table[index];
 
    // if slot is occupied
-   if (hash_table[index] != 0){
+   if ((tenant->session_id != 0) & (tenant->ev_count < MAX_EVICTIONS)){
       printf("Collision! Evicting tenant %" PRIu64 " for %" PRIu64 " at index %d\n", 
-              hash_table[index], key, index);
-      // call recursively; could lead to eviction chain
-      hash_insert(hash_table, table_size, key * SECOND_PRIME);
+              tenant->session_id, player.session_id, index);
+      
+      // update eviction count for the egg we finna push out
+      tenant.ev_count++;
+      // call recursively; replaced eviction chain with a hard limit
+      hash_insert(hash_table, table_size, tenant);
       NUM_COLLISIONS += 1;
-   } else {
+   } else if ((tenant->session_id != 0) & (tenant->ev_count >= MAX_EVICTIONS)){ 
+      printf("Collision! Evicting tenant %" PRIu64 " for %"PRIu64 " at index %d\n", 
+                   tenant.session_id, player.session_id, index);
+      printf("Current tenant has nowhere to go this holiday season, please build more homes!\n");
+
+      NUM_LOST_PLAYERS++;
+  
+   }
+   else {
       printf("Empty slot at %d. Inserting %" PRIu64 "\n", index, key);
    }
 
    // Actual storage executed here
-   hash_table[index] = key;
+   hash_table[index] = player;
 
 }
 
-void hash_delete(uint64_t* hash_table, int table_size, uint64_t key){
-   unsigned int index = mod_hash(key, table_size);
+void hash_delete(struct playerTag* hash_table, int table_size, struct playerTag player) {
+   unsigned int index = calc_hash(player.session_id, table_size);
+   struct playerTag* tenant = &hash_table[index];
 
-   if (hash_table[index] == key){
-      hash_table[index] = 0;
-      printf("Deleted key %" PRIu64 " from index %d\n", key, index);
+   if (tenant->session_id == player.session_id){
+      tenant->session_id = (uint64_t)0;
+      printf("Deleted key %" PRIu64 " from index %d\n", tenant.session_id, index);
       NUM_SUCC_DELETIONS += 1;
-   } else if (hash_table[index] == 0){
+   } else if (tenant->session_id == 0){
       printf("Delete failed: index %d is empty\n", index);
    } else {
       printf("Delete failed: a different key was found in index %d\n", index);
@@ -124,15 +136,23 @@ void hash_delete(uint64_t* hash_table, int table_size, uint64_t key){
 }
 
 int main(int argc, char* argv[]){
-   if (argc <= 3){
+
+   if (argc <= 3 | argc > 6){
       printf("Error: Illegal arguments\n");
       printf("Usage: mod-hash <table_size>, <num_keys>, <num_deletes>\n"
             "Optional: <prime>, <second_prime>\n");
       return 1; 
+
+   /*
    } else if (argc > 4) {
       PRIME = (unsigned int)atoi(argv[4]);
       SECOND_PRIME = (unsigned int)atoi(argv[5]);
    }
+
+   I could use this to make a third and fourth slot 
+   with a function like mod_hash
+
+   */
 
    int table_size = atoi(argv[1]);
    int num_keys = atoi(argv[2]);
@@ -151,24 +171,14 @@ int main(int argc, char* argv[]){
    }
 
    // Use time to create a "random" number generator
+   
    srand((unsigned int)time(NULL));
 
    // allocate memory for key array
-   uint64_t* keys = malloc(num_keys * sizeof(uint64_t));
-   if (keys == NULL){
-      printf("Memory allocation error while creating key array\n");
-      return 1;
-   }
    printf("Allocated %d spaces for keys in key array\n", num_keys);
 
-   #pragma omp parallel for 
-   for (int i = 0; i < num_keys; i++){
-      printf("Generating key %d for input array\n", i);
-      keys[i] = generate_session_id();
-   } 
-
-   // Allocate/initialize empty (-1) hash table
-   uint64_t* hash_table = malloc(table_size * sizeof(uint64_t));
+   // Allocate/initialize empty hash table
+   struct playerTag* hash_table = malloc(table_size * sizeof(struct playerTag));
    if (hash_table == NULL){
       printf("Memory allocation error while creating hash table\n");
       return 1;
@@ -176,7 +186,8 @@ int main(int argc, char* argv[]){
    printf("Allocated %d spaces for hash table\n", table_size);
    
    for (int i = 0; i < table_size; i++){
-      hash_table[i] = 0; 
+      hash_table[i].session_id = (uint64_t)0; 
+      hash_table[i].ev_count = 0;
    }
 
    printf("Initialized hash table\n\n");
