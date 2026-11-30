@@ -3,13 +3,13 @@
 A demonstration of murmurhash3 hash function used in 
 a cuckoo hash algorithm.
 
-Creates an array of size num_keys in parallel , populates the array with 
+Creates a playerTag array of size num_keys in parallel , populates the array with 
 session IDs, uses hash_insert to migrate keys to the hash table. 
 
-Hash_insert uses mod_hash to 
+Hash_insert uses calc_hash and mod_hash to 
 define where the key value goes in the table. 
 
-Has infinite eviction chain bug...
+Has eviction limitation...
 
 */
 

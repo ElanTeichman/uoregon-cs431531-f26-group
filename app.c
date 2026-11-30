@@ -4,6 +4,21 @@
 #include "app.h"
 #include <stdint.h>
 
+
+/*
+
+Generate a session id for a player 
+
+In a real game server this would likely be
+built from an ip or mac address or some
+combination. But that is a decision of the 
+application. 
+
+Here we use thread safe rand with a mask
+to shape a simulated work version.
+
+*/
+ 
 uint64_t generate_session_id(void){
  
     // create 16 bit building blocks
@@ -22,6 +37,32 @@ uint64_t generate_session_id(void){
 
 }
 
+/* 
+
+For a game like CS2 where inputs are registered quickly,
+an insertion of a player may include information
+such as:
+
+NetworkID : tag for where information is coming from
+TableIndex : regardless of the structure that stores
+             this player and its attributes, there is
+             a direct link
+Player : the list of attributes relevant to the 3D 
+         space that the user is meant to shape
+
+among others. I have not been able to find detailed
+explanations of the inner workings of CS2's dedicated
+servers. 
+
+Nonetheless, using a lookup operation and cuckoo
+algorithm to find and populate results to players
+may be an interesting juxtaposition when measuring
+latency results between my implementation and 
+modern game servers. Which is why I chose to 
+give the player information about itself and nothing
+else. 
+
+*/
 
 struct playerTag init_player(){
     struct playerTag player;
@@ -44,6 +85,7 @@ struct playerTag* generate_pt_array(int size){
     }
     return player_array;
 }
+
 
 /*
 int main(){
