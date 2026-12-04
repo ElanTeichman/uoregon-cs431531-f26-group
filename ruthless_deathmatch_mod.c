@@ -1,19 +1,13 @@
 /*
 
-A cuckoo hash table that uses MurmurHash3 to pick two possible nests
-for every player, with a hard eviction limit of MAX_EVICTIONS 
-
 Runs a game session. Reports the average time of each:
 
    1. insert  every generated player including START_PLAYERS
-   2. lookup  every connected player 32 times each second
-   3. delete  a random player every (few) second(s) 
+   2. lookup  every connected player 64 times each second
+   3. delete  a random player every few seconds 
 
-The game session is a simulated 10 minutes (600 seconds) or 19200 ticks at 32 ticks a second.
+The game session is a simulated 5 minutes (300 seconds) or 19200 ticks at 64 ticks a second.
 Actually faster because the server doesn't sleep after each tick, it updates back to back.
-
-Run:
-   ./ruthless_cuckoo_murmur <table_size> <seconds> [seed]
 
 serial so far
 */
@@ -24,11 +18,11 @@ serial so far
 #include <inttypes.h>
 #include <time.h>
 
-#include "murmur3.h"   // MurmurHash3_x64_128
 #include "common.h"
 
 #define MAX_EVICTIONS 2
-#define HASH_SEED     0x9737baacU   // fixed, so a key always hashes the same way
+unsigned int PRIME = 88883;
+unsigned int SECOND_PRIME = 67000009;
 
 
 
@@ -77,20 +71,15 @@ uint64_t generate_session_id(void){
 }
 
 
-// Use the two hashes computed by MurmurHash3 and seed
-// to determine where the player will go in table
-
+// Two nests per key from crazy_cuckoo with two primes.
+// A key ALWAYS gets the same two nests.
 void get_nests(uint64_t session_id, uint64_t table_size,
                uint64_t* nest0, uint64_t* nest1){
-   uint64_t hashes[2];
-   MurmurHash3_x64_128(&session_id, (int)sizeof(session_id), HASH_SEED, hashes);
-
-   *nest0 = hashes[0] % table_size;
-   *nest1 = hashes[1] % table_size;
-
-   // Cuckoo needs two different nests.
+   *nest0 = (session_id * PRIME) % table_size;
+   *nest1 = (session_id * SECOND_PRIME) % table_size;
+   // duplicate check from ruthless_cuckoo
    if (*nest1 == *nest0){
-      *nest1 = (*nest0 + 1) % table_size;
+      *nest1 = (*nest1 + 1) % table_size;
    }
 }
 
@@ -218,10 +207,10 @@ int hash_delete(struct slot* table, uint64_t table_size, uint64_t session_id){
 
 /* -- Game logic -- */
 
-#define TICK_RATE 32 
-#define START_PLAYERS 750 
-#define MAX_PLAYERS 1000
-#define LEAVE_CHANCE 0.02 // players leave and join frequently
+#define TICK_RATE 64
+#define START_PLAYERS 25
+#define MAX_PLAYERS 32
+#define LEAVE_CHANCE 0.002 // players leave and join infrequently
 #define JOIN_CHANCE 0.01
 
 // an input from the client
@@ -396,8 +385,8 @@ int main(int argc, char* argv[]){
       printf("Usage: %s <table_size> <seconds> [seed]\n", argv[0]);
       return 1;
    }
-   long seconds = 600;
-   long table_size_in = 2048;
+   long seconds = 300;
+   long table_size_in = 64;
    unsigned int seed = (unsigned int)time(NULL);
 
    if (argc > 1){
@@ -433,7 +422,7 @@ int main(int argc, char* argv[]){
       table[i] = EMPTY_SLOT;
    }
 
-   // every row starts free so count them out from the top
+   // every row starts free so hand them out from the top
    for (int r = MAX_PLAYERS - 1; r >= 0; r--){
       free_rows[num_free++] = r;
    }
@@ -516,7 +505,7 @@ int main(int argc, char* argv[]){
    double game_time = ElapsedTime(DMATCH_GAME);
    double server_time = insert_time + lookup_time + delete_time + game_time;
 
-   printf("match simulated for %ld seconds at %d Hz with %" PRIu64 " slots\n",  
+   printf("deathmatch simulated for %ld seconds at %d Hz with %" PRIu64 " slots\n",  
            seconds, TICK_RATE, table_size);
 
    printf("players: %d at start, %" PRIu64 " joins in total, %" PRIu64 " leaves, "

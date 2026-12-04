@@ -2,7 +2,7 @@
 
 A cuckoo-style table with two nests per player (from PRIME and
 SECOND_PRIME, see get_nests) plus a redundant array: a small linear
-stash that catches players whose two nests are both full.
+"stash" that catches players whose two nests are both full.
 
 Game logic is the same.
 
@@ -21,10 +21,10 @@ serial
 #include <inttypes.h>
 #include <time.h>
 
+#include "murmur3.h"   // MurmurHash3_x64_128
 #include "common.h"
 
-unsigned int PRIME = 88883;
-unsigned int SECOND_PRIME = 67000009;
+#define HASH_SEED     0x9737baacU   // fixed, so a key always hashes the same way
 
 
 // The player only knows who it is. 8 bytes.
@@ -49,7 +49,7 @@ static const struct slot EMPTY_SLOT = { {0}, 0, 0 };
 // The redundant array. A player is in exactly one place: one of its
 // two nests OR here. Connected players never exceed MAX_PLAYERS, so the
 // array never needs more room than that.
-#define ARRAY_CAP 1000           // must be >= MAX_PLAYERS (set in the game section)
+#define ARRAY_CAP 32           // must be >= MAX_PLAYERS (set in the game section)
 
 struct slot redundant[ARRAY_CAP];
 int num_redundant = 0;
@@ -79,15 +79,20 @@ uint64_t generate_session_id(void){
 }
 
 
-// Two nests per key from crazy_cuckoo with two primes.
-// A key ALWAYS gets the same two nests.
+// Use the two hashes computed by MurmurHash3 and seed
+// to determine where the player will go in table
+
 void get_nests(uint64_t session_id, uint64_t table_size,
                uint64_t* nest0, uint64_t* nest1){
-   *nest0 = (session_id * PRIME) % table_size;
-   *nest1 = (session_id * SECOND_PRIME) % table_size;
-   // duplicate check from ruthless_cuckoo
+   uint64_t hashes[2];
+   MurmurHash3_x64_128(&session_id, (int)sizeof(session_id), HASH_SEED, hashes);
+
+   *nest0 = hashes[0] % table_size;
+   *nest1 = hashes[1] % table_size;
+
+   // Cuckoo needs two different nests.
    if (*nest1 == *nest0){
-      *nest1 = (*nest1 + 1) % table_size;
+      *nest1 = (*nest0 + 1) % table_size;
    }
 }
 
@@ -174,6 +179,8 @@ int table_delete(struct slot* table, uint64_t table_size, uint64_t session_id){
 }
 
 
+/* ---------------- what the game calls ---------------- */
+
 void hash_insert(struct slot* table, uint64_t table_size,
                  struct playerTag player, uint32_t value){
    uint64_t n0, n1;
@@ -197,10 +204,9 @@ void hash_insert(struct slot* table, uint64_t table_size,
    }
 
    // both nests are full
-   // insert to redundant array
+   // insert to linear redundant array
    array_insert(newcomer);
 }
-
 
 // Serial: table first, then the array only if the table missed.
 int hash_lookup(struct slot* table, uint64_t table_size,
@@ -228,15 +234,15 @@ int hash_delete(struct slot* table, uint64_t table_size, uint64_t session_id){
 }
 
 
-/* --- Game logic --- */
+/* -- Game logic -- */
 
-#define TICK_RATE 32 
-#define START_PLAYERS 750 
-#define MAX_PLAYERS 1000 
+#define TICK_RATE 64
+#define START_PLAYERS 25
+#define MAX_PLAYERS 32
 #if ARRAY_CAP < MAX_PLAYERS
 #error "ARRAY_CAP must be at least MAX_PLAYERS"
 #endif
-#define LEAVE_CHANCE 0.02 // players leave and join frequently
+#define LEAVE_CHANCE 0.002 // players leave and join infrequently
 #define JOIN_CHANCE 0.01
 
 // an input from the client
@@ -362,8 +368,7 @@ struct usercmd make_input(uint64_t session_id){
 }
 
 
-// game logic for an input
-// copy info from command to player state
+// game logic for an input; copy info from command to player state
 // using hash_lookup in main()
 void apply_input(int row, const struct usercmd* cmd){
    struct player_state* p = &states[row];
@@ -535,7 +540,7 @@ int main(int argc, char* argv[]){
    double game_time = ElapsedTime(DMATCH_GAME);
    double server_time = insert_time + lookup_time + delete_time + game_time;
 
-   printf("session simulated for %ld seconds at %d Hz with %" PRIu64 " slots\n",  
+   printf("deathmatch simulated for %ld seconds at %d Hz with %" PRIu64 " slots\n",  
            seconds, TICK_RATE, table_size);
 
    printf("players: %d at start, %" PRIu64 " joins in total, %" PRIu64 " leaves, "
