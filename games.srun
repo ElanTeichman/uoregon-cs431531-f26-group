@@ -1,0 +1,28 @@
+#!/bin/bash
+#SBATCH --account=cis431_531            ### your ‘charge’ account 
+#SBATCH --partition=compute             ### queue to submit to
+#SBATCH --job-name=games                ### job name
+#SBATCH --output=output/games_%A.out    ### file in which to store job stdout
+#SBATCH --error=output/games_%A.err     ### file in which to store job stderr
+#SBATCH --time=00:15:00                 ### wall-clock time limit, in minutes
+#SBATCH --mem=16000M                    ### memory limit per node (K|M|G|T)
+#SBATCH --nodes=1                       ### number of nodes to use
+#SBATCH --ntasks-per-node=1             ### number of MPI tasks per node
+#SBATCH --cpus-per-task=1               ### number of CPUs for each task
+
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export OMP_PLACES="cores"
+export OMP_PROC_BIND='spread'
+export OMP_DISPLAY_ENV='true'
+
+for prog in ruthless_deathmatch_murmur ruthless_deathmatch_mod redundant_deathmatch_murmur redundant_deathmatch_mod; do
+   echo "===== $prog 64 300"
+   ./$prog 64 300
+   echo
+done
+
+for prog in ruthless_mmo_murmur ruthless_mmo_mod redundant_mmo_murmur redundant_mmo_mod; do
+   echo "===== $prog 1000 600"
+   ./$prog 1000 600
+   echo
+done
