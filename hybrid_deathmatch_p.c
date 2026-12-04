@@ -552,7 +552,7 @@ int main(int argc, char* argv[]){
          // in this loop each thread gets its own missed and array_hits
          // static since loop iterations are roughly equivalent
 
-         #pragma omp for schedule(static) reduction(+:missed, array_hits)
+         #pragma omp for schedule(dynamic) reduction(+:missed, array_hits)
          for (int k = 0; k < num_connected; k++){
             uint32_t row;
             int found = hash_lookup(table, table_size, inputs[k].session_id, &row);
