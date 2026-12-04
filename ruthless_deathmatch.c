@@ -3,15 +3,17 @@
 A cuckoo hash table that uses MurmurHash3 to pick two possible nests
 for every player, with a hard eviction limit of MAX_EVICTIONS 
 
-Runs three tests and reports the total time of each, measured with
-common.c timer (ReadTSC / ElapsedTime):
+Runs a game session. Reports the average time of each:
 
-   1. insert  every generated player
-   2. lookup  every generated player
-   3. delete  the first num_deletes players
+   1. insert  every generated player including START_PLAYERS
+   2. lookup  every connected player 64 times each second
+   3. delete  a random player every few seconds 
+
+The game session is a simulated 5 minutes (300 seconds) or 19200 ticks at 64 ticks a second.
+Actually faster because the server doesn't sleep after each tick, it updates back to back.
 
 Run:
-   ./ruthless_cuckoo_murmur <table_size> <num_keys> <num_deletes> [seed]
+   ./ruthless_cuckoo_murmur <table_size> <seconds> [seed]
 
 serial so far
 */
@@ -240,13 +242,14 @@ struct player_state{
    int inputs_processed;
 };
 
+// where the player state is actually stored
 struct player_state states[MAX_PLAYERS];
 
 int free_rows[MAX_PLAYERS]; // empty rows of states to use
 int num_free = 0;
 
 int connected[MAX_PLAYERS]; // rows of active player states
-int num_connected = 0;
+int num_connected = 0; // at start, nobody is connected
 
 // timers
 
@@ -260,7 +263,7 @@ uint64_t NUM_LEAVES = 0;
 uint64_t NUM_LOOKUPS = 0;
 uint64_t NUM_MISSED_INPUTS = 0; // inputs from a player the table dropped
 
-double random_unit(void){
+double random_unit(void){ // to generate player movements 
    return (double)rand() / ((double)RAND_MAX + 1.0); // 0 <= x < 1
 }
 
@@ -270,9 +273,11 @@ void player_join(struct slot* table, uint64_t table_size){
       return;
    }
 
+   // MAX_PLAYERS == 32 means first player to join gets free_rows[31]
    int row = free_rows[--num_free]; // decrement num_free and take spot
 
    // initialize a random player
+   // in the available row
    struct player_state* p = &states[row];
    p->session_id = generate_session_id();
    p->x = rand() % 1000; // give it some random coordinates
@@ -280,10 +285,12 @@ void player_join(struct slot* table, uint64_t table_size){
    p->buttons = 0;
    p->inputs_processed = 0;
 
-   // translate player to the hash table
+   // now there is a place in the array for the player state
+   // translate player session_id to the hash table
    struct playerTag player;
    player.session_id = p->session_id;
 
+   // then time the insertion to the table
    uint64_t start = ReadTSC();
    hash_insert(table, table_size, player, (uint32_t)row);
    DMATCH_INSERT += ReadTSC() - start;
@@ -295,21 +302,31 @@ void player_join(struct slot* table, uint64_t table_size){
 
 
 // player leaves the server
+// opposite of player_join()
+// uses delete instead of insert
 void player_leave(struct slot* table, uint64_t table_size){
+   // nobody to delete
    if (num_connected == 0) return;
 
    // command a random player to rage quit
    int k = rand() % num_connected;
    int row = connected[k];
 
+   // time the random deletion
+   // accessed here as a random member of connected
+   // plugged into states (the player state array) to
+   // produce the session_id(). 
    uint64_t start = ReadTSC();
    hash_delete(table, table_size, states[row].session_id);
    DMATCH_DELETE += ReadTSC() - start;
 
-   // disconnect the leaving player
+   // disconnect the leaving player by copying the last element of 
+   // num_connected to connected[k] and decrementing num_connected
+   // so the loop ignores values outside of bounds. 
    connected[k] = connected[--num_connected];
    // give its space back to the community
    free_rows[num_free++] = row;
+
    NUM_LEAVES++;
 }
 
@@ -326,6 +343,7 @@ struct usercmd make_input(uint64_t session_id){
 
 
 // game logic for an input; copy info from command to player state
+// using hash_lookup in main()
 void apply_input(int row, const struct usercmd* cmd){
    struct player_state* p = &states[row];
    p->x += cmd->move_x;
@@ -335,6 +353,42 @@ void apply_input(int row, const struct usercmd* cmd){
 }
 
 
+// AI generated** functions to average our lookup calculation
+/* How long does one timer measurement (ReadTSC, ReadTSC, subtract)
+   take by itself? Inserts and deletes are timed one call at a time,
+   so each of their measurements includes this cost once. Lookups
+   are timed per tick for a whole batch. Subtracting it makes the
+   averages comparable.
+
+   - Claude
+*/
+
+// basically run ReadTSC() a bunch and average the time it takes
+// to get an estimate for what its adding to our times.
+double measure_timer_overhead(void){
+   int reps = 1000000;
+   uint64_t total = 0;
+   for (int i = 0; i < reps; i++){
+      uint64_t start = ReadTSC();
+      total += ReadTSC() - start;
+   }
+   return ElapsedTime(total) / reps;
+}
+
+/* Average seconds per operation, with the timer overhead taken out 
+
+   - Claude
+*/
+
+double per_op(double total_time, uint64_t measurements, 
+              double overhead, uint64_t count){
+   if (count == 0){ return 0.0; }
+
+   double t = (total_time - (double)measurements * overhead) / (double)count;
+   if (t < 0.0) { t = 0.0; }
+
+   return t;
+}
 
 int main(int argc, char* argv[]){
 
@@ -410,9 +464,10 @@ int main(int argc, char* argv[]){
       for (int k = 0; k < num_connected; k++){
          uint32_t row;
          if (hash_lookup(table, table_size, inputs[k].session_id, &row)){
-            rows[k] = (int)row;
+            rows[k] = (int)row; // the table says states[row] holds
+                                // the inputs we are about to apply 
          } else {
-            rows[k] = -1;
+            rows[k] = -1;       // the table says it lost the player
          }
       }
       DMATCH_LOOKUP += ReadTSC() - start;
@@ -422,6 +477,7 @@ int main(int argc, char* argv[]){
       start = ReadTSC();
       for (int k = 0; k < num_connected; k++){
          if (rows[k] >= 0){
+            // send the inputs we made
             apply_input(rows[k], &inputs[k]);
          } else {
             NUM_MISSED_INPUTS++;
@@ -471,6 +527,19 @@ int main(int argc, char* argv[]){
    printf("Lookup time: %f s  (%" PRIu64 " lookups)\n", lookup_time, NUM_LOOKUPS);
    printf("Delete time: %f s  (%" PRIu64 " deletes)\n", delete_time, NUM_LEAVES);
    printf("Game logic time (computing work on the player data):  %f s\n\n", game_time);
+
+   double overhead = measure_timer_overhead();
+
+   double insert_avg = per_op(insert_time, NUM_JOINS, overhead, NUM_JOINS);
+
+   double lookup_avg = per_op(lookup_time, (uint64_t)num_ticks, overhead, NUM_LOOKUPS);
+   
+   double delete_avg = per_op(delete_time, NUM_LEAVES, overhead, NUM_LEAVES);
+
+   printf("Averages with overhead of %.1f ns per measurement removed:\n", overhead * 1e9);
+   printf("\tInsert: %8.1f ns\n", insert_avg * 1e9);
+   printf("\tLookup: %8.1f ns\n", lookup_avg * 1e9);
+   printf("\tDelete: %8.1f ns\n", delete_avg * 1e9);
 
    printf("average tick: %.3f us of a %.3f ms budget (%.4f%% used)\n",
           server_time / num_ticks * 1e6, budget * 1e3,
