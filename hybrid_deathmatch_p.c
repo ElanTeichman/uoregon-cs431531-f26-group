@@ -10,6 +10,8 @@ In ruthless, the two limits threw a player away. Here the player who
 would have been lost goes into the redundant array instead. Lookup and
 delete check the two nests and scan the array.
 
+Split the array into locked sections
+
 */
 
 #include <stdio.h>
@@ -25,8 +27,6 @@ delete check the two nests and scan the array.
 
 #define MAX_EVICTIONS 2
 #define HASH_SEED     0x9737baacU   // fixed, so a key always hashes the same way
-
-
 
 // The player only knows who it is. 8 bytes.
 // session_id == 0 is reserved for empty. 
@@ -59,10 +59,10 @@ uint64_t NUM_SUCC_DELETES = 0;
 
 
 
-// The redundant array. A player is in exactly one place: one of its
+// The redundant array. A player is in one of its
 // two nests OR here. Connected players never exceed MAX_PLAYERS, so the
 // array never needs more room than that.
-#define ARRAY_CAP 32           // must be >= MAX_PLAYERS (set in the game section)
+#define ARRAY_CAP 32 
 
 struct slot redundant[ARRAY_CAP];
 int num_redundant = 0;
@@ -72,7 +72,9 @@ uint64_t NUM_LOST = 0;   // array is full not accepting newcomers
 uint64_t NUM_ARRAY_HITS = 0;   // lookups answered by the array
 int PEAK_REDUNDANT     = 0;   // most players in the array at once
 
-
+// simulate work done by the game server to 
+// use address tuple or whatever the game dev
+// uses as seed to generate player session id's
 uint64_t generate_session_id(void){
    uint64_t p1 = (uint64_t)(rand() & 0xFFFF);
    uint64_t p2 = (uint64_t)(rand() & 0xFFFF);
@@ -105,51 +107,102 @@ void get_nests(uint64_t session_id, uint64_t table_size,
    }
 }
 
+/* --- locking --- */
 
-/* ---- the redundant array ---- */
+// keep it small for deathmatch table 
+#define NUM_STRIPES 16 // number of locks/table segments
+#define SLOTS_PER_STRIPE 4
+
+omp_lock_t array_lock;
+
+omp_lock_t stripes[NUM_STRIPES];
+
+void init_locks(void){
+   for (int i = 0; i < NUM_STRIPES; i++){
+      omp_init_lock(&stripes[i]);
+   }
+   omp_init_lock(&array_lock);
+}
+
+// find stripe of a slot index (player session id -> get_nests() -> slot index)
+int stripe_of(uint64_t slot_index){
+   return (int)((slot_index / SLOTS_PER_STRIPE) % NUM_STRIPES);
+}
+
+void destroy_locks(void){
+   for (int i = 0; i < NUM_STRIPES; i++){
+      omp_destroy_lock(&stripes[i]);
+   }
+   omp_destroy_lock(&array_lock);
+}
+
+// lock a portion of the table
+void lock_stripe_of(uint64_t slot){
+   omp_set_lock(&stripes[stripe_of(slot)]);
+}
+
+// unlock a portion of the table
+void unlock_stripe_of(uint64_t slot){
+   omp_unset_lock(&stripes[stripe_of(slot)]);
+}
+
+
+/* ---- the redundant array tasks ---- */
 
 // Append to the end of the array.
 void array_insert(struct slot newcomer){
+   omp_set_lock(&array_lock);
    if (num_redundant == ARRAY_CAP){ // 32 in deathmatch
+      #pragma omp atomic 
       NUM_LOST++;
+      omp_unset_lock(&array_lock);
       return;
    }
    redundant[num_redundant++] = newcomer;
+   #pragma omp atomic
    NUM_ARRAY_INSERTS++;
    if (num_redundant > PEAK_REDUNDANT){
       PEAK_REDUNDANT = num_redundant;
    }
+   omp_unset_lock(&array_lock);
 }
 
 // Scan the array. Returns 1 and writes the value if found 
 // stop: if not NULL, the scan gives up as soon as *stop becomes nonzero.
-// In this serial version it is always NULL. In the parallel version the
-// table side sets it when it finds the player first.
+// the table side sets it when it finds the player first.
 int array_lookup(uint64_t session_id, uint32_t* value_out, const int* stop){
+   omp_set_lock(&array_lock);
    for (int i = 0; i < num_redundant; i++){
       if (stop != NULL && *stop){
+         omp_unset_lock(&array_lock);
          return 0;   // the table already answered
       }
       if (redundant[i].player.session_id == session_id){
          *value_out = redundant[i].value;
+         omp_unset_lock(&array_lock);
          return 1;
       }
    }
+   omp_unset_lock(&array_lock);
    return 0;
 }
 
 // Remove from the array: swap-and-pop, like player_leave does with connected.
 int array_delete(uint64_t session_id, const int* stop){
+   omp_set_lock(&array_lock);
    for (int i = 0; i < num_redundant; i++){
       if (stop != NULL && *stop){
+         omp_unset_lock(&array_lock);
          return 0;
       }
       if (redundant[i].player.session_id == session_id){
          redundant[i] = redundant[--num_redundant];
          redundant[num_redundant] = EMPTY_SLOT;
+         omp_unset_lock(&array_lock);
          return 1;
       }
    }
+   omp_unset_lock(&array_lock);
    return 0;
 }
 
@@ -170,6 +223,7 @@ void hash_insert(struct slot* table, uint64_t table_size,
       return;
    }
 
+   #pragma omp atomic
    NUM_INSERTED++;
 
    struct slot newcomer;
@@ -178,24 +232,39 @@ void hash_insert(struct slot* table, uint64_t table_size,
    newcomer.ev_count = 0;
 
    // Case 1: one of the two nests is empty. Found a home! 
-   if (table[n0].player.session_id == 0){
-      table[n0] = newcomer;
-      return;
-   }
-   if (table[n1].player.session_id == 0){
-      table[n1] = newcomer;
-      return;
+   uint64_t nests[2] = { n0, n1 };
+   // one at a time to avoid deadlocks in the same call
+   for (int i = 0; i < 2; i++){
+      // lock section of table where it resides
+      lock_stripe_of(nests[i]);
+      if (table[nests[i]].player.session_id == 0){
+         table[nests[i]] = newcomer;
+         unlock_stripe_of(nests[i]);
+         return;
+      }
+      
+      unlock_stripe_of(nests[i]);
    }
 
+/* We lose a nice distribution quality for fewer barriers
    // Case 2: both nests are full. Evict the least evicted tenant
    uint64_t from = n0;
    if (table[n1].ev_count < table[n0].ev_count){
       from = n1;
    }
+   ev_counts could change if inserts are done in parallel,
+   instead lets just kick one of the two nested players
+   say n0.
+*/
+   // Case 2: both nests are full. Evict n0
+   uint64_t from = n0;
 
+   lock_stripe_of(from); // lock the stripe we evict from
    struct slot ev_tenant = table[from]; // the tenant we kick out
    table[from] = newcomer;   // the newcomer takes its place
+   unlock_stripe_of(from);
    ev_tenant.ev_count++;
+   #pragma omp atomic
    NUM_EVICTIONS++;
    int displaced = 1;       // tenants this insert has pushed out so far
 
@@ -205,6 +274,7 @@ void hash_insert(struct slot* table, uint64_t table_size,
 
       // Limit 1: this tenant has now been evicted too many times in its life.
       if (ev_tenant.ev_count > MAX_EVICTIONS){
+         #pragma omp atomic
          NUM_ARRAY_VIA_LIFETIME++;
          array_insert(ev_tenant);   // instead of losing them
          return;
@@ -214,13 +284,18 @@ void hash_insert(struct slot* table, uint64_t table_size,
       get_nests(ev_tenant.player.session_id, table_size, &a, &b);
       uint64_t to = (from == a) ? b : a;   // the nest it was NOT in
 
+      // lock the stripe of the nest ev was not originally in 
+      lock_stripe_of(to);
       if (table[to].player.session_id == 0){
          table[to] = ev_tenant;                // found a home
+         unlock_stripe_of(to);
          return;
       }
 
       // Limit 2: this insert already pushed out MAX_EVICTIONS tenants.
       if (displaced >= MAX_EVICTIONS){
+         unlock_stripe_of(to);
+         #pragma omp atomic 
          NUM_ARRAY_VIA_CHAIN++;
          array_insert(ev_tenant);   // instead of losing them
          return;
@@ -229,9 +304,16 @@ void hash_insert(struct slot* table, uint64_t table_size,
       // Swap/recursion: evicted tenant moves in, the tenant there becomes the new carry over.
       struct slot next = table[to];
       table[to] = ev_tenant;
+      // finished with stripe of last evicted tenant
+      unlock_stripe_of(to);
+
       next.ev_count++;
+      #pragma omp atomic
       NUM_EVICTIONS++;
       displaced++;
+
+      // we dont need to lock here, since the loop restarts and we lock 
+      // stripe of to
 
       ev_tenant = next;
       from  = to; // new carry over came from to...
@@ -239,7 +321,7 @@ void hash_insert(struct slot* table, uint64_t table_size,
 }
 
 
-// Lookup: check both nests. Returns 1 if found in nest
+// Lookup: check both nests and array. Returns 1 if found in nest
 // and write the value to value_out
 
 int hash_lookup(struct slot* table, uint64_t table_size,
@@ -256,14 +338,14 @@ int hash_lookup(struct slot* table, uint64_t table_size,
       return 1;
    }
    // not in either nest: scan the redundant array
-   if (array_lookup(session_id, value_out, NULL)){
+   if (array_lookup(session_id, value_out, NULL)){ // returns 1 found : 0
       return 2;
    }
    return 0;
 }
 
 
-// Delete: check both nests, clear the slot it's in.
+// Delete: check both nests and array, clear the slot it's in.
 // Returns 0 if delete doesnt find player...
 
 int hash_delete(struct slot* table, uint64_t table_size, uint64_t session_id){
@@ -288,9 +370,6 @@ int hash_delete(struct slot* table, uint64_t table_size, uint64_t session_id){
 #define TICK_RATE 64
 #define START_PLAYERS 25
 #define MAX_PLAYERS 32
-#if ARRAY_CAP < MAX_PLAYERS
-#error "ARRAY_CAP must be at least MAX_PLAYERS"
-#endif
 #define LEAVE_CHANCE 0.002 // players leave and join infrequently
 #define JOIN_CHANCE 0.01
 
@@ -346,7 +425,8 @@ void player_join(struct slot* table, uint64_t table_size){
    // MAX_PLAYERS == 32 means first player to join gets free_rows[31]
    int row = free_rows[--num_free]; // decrement num_free and take spot
 
-   // initialize a random player
+   // initialize a player with random coordinates
+   // and no processed inputs
    // in the available row
    struct player_state* p = &states[row];
    p->session_id = generate_session_id();
@@ -356,7 +436,7 @@ void player_join(struct slot* table, uint64_t table_size){
    p->inputs_processed = 0;
 
    // now there is a place in the array for the player state
-   // translate player session_id to the hash table
+   // translate player session_id to the hash table player struct
    struct playerTag player;
    player.session_id = p->session_id;
 
@@ -552,7 +632,7 @@ int main(int argc, char* argv[]){
          // in this loop each thread gets its own missed and array_hits
          // static since loop iterations are roughly equivalent
 
-         #pragma omp for schedule(dynamic) reduction(+:missed, array_hits)
+         #pragma omp for schedule(static) reduction(+:missed, array_hits)
          for (int k = 0; k < num_connected; k++){
             uint32_t row;
             int found = hash_lookup(table, table_size, inputs[k].session_id, &row);
