@@ -1,0 +1,38 @@
+#!/bin/bash
+#SBATCH --account=cis431_531            ### your ‘charge’ account
+#SBATCH --partition=compute             ### queue to submit to
+#SBATCH --job-name=scaling              ### job name
+#SBATCH --output=output/scaling_%A.out  ### file in which to store job stdout
+#SBATCH --error=output/scaling_%A.err   ### file in which to store job stderr
+#SBATCH --time=20:00                 ### wall-clock time limit
+#SBATCH --mem=16000M                    ### memory limit per node (K|M|G|T)
+#SBATCH --nodes=1                       ### number of nodes to use
+#SBATCH --ntasks-per-node=1             ### number of MPI tasks per node
+#SBATCH --cpus-per-task=8               ### number of CPUs (= OpenMP threads)
+
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export OMP_PLACES="cores"
+export OMP_PROC_BIND='spread'
+
+# ---- change these between runs ----
+PLAYERS=100000        # players in the match
+TABLE_SIZE=200000     # slots in the table (2x players = 50% full)
+SIM_SECONDS=60        # simulated seconds
+CHURN=100             # leave/join rolls per tick (about PLAYERS / 1000)
+RUNS=5                # runs per program (seeds 1..RUNS)
+
+STRIPES=$((TABLE_SIZE / 4))   # one lock per 4 slots
+
+mkdir -p output
+
+for prog in massive_parallel_cuckoo_mmo aligned_massive_parallel_cuckoo_mmo; do
+   gcc -O2 -fopenmp -DSTART_PLAYERS=$PLAYERS -DNUM_STRIPES=$STRIPES \
+       -DLEAVE_CHANCE=0.5 -DJOIN_CHANCE=0.9 -DCHURN_TRIES=$CHURN \
+       $prog.c common.c murmur3.c -o $prog -lm
+
+   for run in $(seq 1 $RUNS); do
+      echo "===== $prog $TABLE_SIZE $SIM_SECONDS $run (run $run of $RUNS)"
+      ./$prog $TABLE_SIZE $SIM_SECONDS $run
+      echo
+   done
+done

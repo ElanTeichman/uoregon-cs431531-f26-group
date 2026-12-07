@@ -1,33 +1,26 @@
-# Builds the 4 ruthless and 4 redundant game programs.
+# Builds the 6 parallel cuckoo programs.
 #
-#   make          build all 8
+#   make          build all 6
 #   make clean    remove the programs and object files
 #
-# _murmur MurmurHash3 get_nests (needs murmur3.o)
-# _mod    PRIME / SECOND_PRIME get_nests
+# parallel_cuckoo_*          plain omp_lock_t stripe locks
+# aligned_parallel_cuckoo_*  each lock padded to its own 64-byte cache line
+# *massive*                  the mmo with sizes set when compiling
+#                            (scaling.srun builds these itself with its own sizes)
 
 CC     = gcc
-CFLAGS = -O2 -Wall -Wextra
+CFLAGS = -O2 -Wall -Wextra -fopenmp
 
-MURMUR_PROGS = ruthless_deathmatch_murmur ruthless_mmo_murmur \
-               redundant_deathmatch_murmur redundant_mmo_murmur
-
-MOD_PROGS    = ruthless_deathmatch_mod ruthless_mmo_mod \
-               redundant_deathmatch_mod redundant_mmo_mod
-
-PROGS = $(MURMUR_PROGS) $(MOD_PROGS)
+PROGS = parallel_cuckoo_deathmatch aligned_parallel_cuckoo_deathmatch \
+        parallel_cuckoo_mmo aligned_parallel_cuckoo_mmo \
+        massive_parallel_cuckoo_mmo aligned_massive_parallel_cuckoo_mmo
 
 .PHONY: all clean
 
 all: $(PROGS)
 
-# programs that use MurmurHash3
-$(MURMUR_PROGS): %: %.o common.o murmur3.o
-	$(CC) $(CFLAGS) $^ -o $@
-
-# programs that use the two primes
-$(MOD_PROGS): %: %.o common.o
-	$(CC) $(CFLAGS) $^ -o $@
+$(PROGS): %: %.o common.o murmur3.o
+	$(CC) $(CFLAGS) $^ -o $@ -lm
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c $< -o $@

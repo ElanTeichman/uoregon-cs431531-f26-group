@@ -1,0 +1,36 @@
+#!/bin/bash
+#SBATCH --account=cis431_531            ### your ‘charge’ account 
+#SBATCH --partition=compute             ### queue to submit to
+#SBATCH --job-name=parallel             ### job name
+#SBATCH --output=output/parallel_%A.out ### file in which to store job stdout
+#SBATCH --error=output/parallel_%A.err  ### file in which to store job stderr
+#SBATCH --time=00:30:00                 ### wall-clock time limit
+#SBATCH --mem=16000M                    ### memory limit per node (K|M|G|T)
+#SBATCH --nodes=1                       ### number of nodes to use
+#SBATCH --ntasks-per-node=1             ### number of MPI tasks per node
+#SBATCH --cpus-per-task=8               ### number of CPUs (= OpenMP threads)
+
+export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+export OMP_PLACES="cores"
+export OMP_PROC_BIND='spread'
+export OMP_DISPLAY_ENV='true'
+
+RUNS=10
+
+mkdir -p output
+
+for prog in parallel_cuckoo_deathmatch aligned_parallel_cuckoo_deathmatch; do
+   for run in $(seq 1 $RUNS); do
+      echo "===== $prog 64 300 $run (run $run of $RUNS)"
+      ./$prog 64 300 $run
+      echo
+   done
+done
+
+for prog in parallel_cuckoo_mmo aligned_parallel_cuckoo_mmo; do
+   for run in $(seq 1 $RUNS); do
+      echo "===== $prog 1000 600 $run (run $run of $RUNS)"
+      ./$prog 1000 600 $run
+      echo
+   done
+done
