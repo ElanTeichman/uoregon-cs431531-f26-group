@@ -201,7 +201,35 @@ void unlock_slot(struct hash_table* t, uint64_t slot_index){
    omp_unset_lock(&t->stripes[stripe_of(slot_index)]);
 }
 
+/* Before, I was locking one line after the other in a for loop
+   This allowed for the non-locked player to change during operations
 
+   Now, both locks are active during the operation, and released afterwards
+*/
+
+void lock_two(struct hash_table* t, uint64_t a, uint64_t b){
+   int sa = stripe_of(a);
+   int sb = stripe_of(b);
+   // the lower stripe is locked first to avoid deadlocking
+   if (sa > sb){
+      uint64_t tmp = sa;
+      sa = sb;
+      sb = tmp; 
+   }
+   omp_set_lock(&t->stripes[sa]);
+   if (sb != sa){ // sb == sa = done
+      omp_set_lock(&t->stripes[sb]);
+   }
+}
+
+void unlock_two(struct hash_table* t, uint64_t a, uint64_t b ){
+   int sa = stripe_of(a);
+   int sb = stripe_of(b);
+   omp_unset_lock(&t->stripes[sa]);
+   if (sb != sa){
+      omp_unset_lock(&t->stripes[sb]);
+   }
+}
 /* ---- the redundant array (one lock for the whole array) ---- */
 
 void array_insert(struct hash_table* t, struct slot s){
@@ -261,24 +289,25 @@ void hash_insert(struct hash_table* t, struct playerTag player, uint32_t value){
    #pragma omp atomic
    t->inserted++;
 
+   lock_two(t, n0, n1);
+
    // Case 1: one of the two nests is empty. Found a home!
-   uint64_t nests[2] = { n0, n1 };
-   for (int i = 0; i < 2; i++){
-      lock_slot(t, nests[i]);
-      if (t->slots[nests[i]].player.session_id == 0){
-         t->slots[nests[i]] = newcomer;
-         unlock_slot(t, nests[i]);
-         return;
-      }
-      unlock_slot(t, nests[i]);
+   if (t->slots[n0].player.session_id == 0){
+      t->slots[n0] = newcomer;
+      unlock_two(t, n0, n1);
+      return;
+   }
+   if (t->slots[n1].player.session_id == 0){
+      t->slots[n1] = newcomer;
+      unlock_two(t, n0, n1);
+      return;
    }
 
    // Case 2: both nests full. The newcomer takes nest 0; its tenant is carried.
    uint64_t from = n0;
-   lock_slot(t, from);
    struct slot ev_tenant = t->slots[from];
    t->slots[from] = newcomer;
-   unlock_slot(t, from);
+   unlock_two(t, n0, n1);
 
    if (ev_tenant.player.session_id == 0){
       return;   // while we did that work another thread emptied the nest 
@@ -356,18 +385,22 @@ int hash_lookup(struct hash_table* t, uint64_t session_id, uint32_t* value_out){
 int hash_delete(struct hash_table* t, uint64_t session_id){
    uint64_t n0, n1;
    get_nests(t, session_id, &n0, &n1);
-   if (n0 < n1){
 
-   get_stripe_of
-   omp_set_lock(&
+   lock_two(t, n0, n1);
+   int found = 0;
+
    if (t->slots[n0].player.session_id == session_id){
       t->slots[n0] = EMPTY_SLOT;
-      return 1;
+      found = 1;
    }
-   if (t->slots[n1].player.session_id == session_id){
+   else if (t->slots[n1].player.session_id == session_id){
       t->slots[n1] = EMPTY_SLOT;
-      return 1;
+      found = 1;
    }
+   unlock_two(t, n1, n0);
+
+   if (found){ return 1; }
+
    return array_delete(t, session_id);
 }
 
